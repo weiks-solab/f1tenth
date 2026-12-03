@@ -4,7 +4,7 @@ import math
 from uuid import uuid4
 
 from f1tenth_overtaking_core.geometry import FrenetTracker, TrackingOptions, load_geometry
-from geometry_msgs.msg import Pose2D
+from geometry_msgs.msg import PointStamped, Pose2D
 from nav_msgs.msg import Odometry
 from overtaking_msgs.msg import RelativeState, SteeringState, VehicleState
 import rclpy
@@ -46,10 +46,19 @@ class LiveRelativeState(Node):
         speed = self.get_parameter('max_speed_mps').value
         if not all(math.isfinite(v) and v > 0 for v in (self.age, self.skew, speed)):
             raise ValueError('input timing and speed limits must be positive and finite')
-        inputs = [self.get_parameter(name).value for name in ('ego_odom', 'opponent_odom')]
+        mode = self.declare_parameter('opponent_input_mode', 'odometry').value
+        point_topic = self.declare_parameter('opponent_point_topic', '/overtaking/input/opponent_point').value
+        self.fixed_speed = self.declare_parameter('opponent_speed_mps', -1.0).value
+        if mode not in ('odometry', 'point_fixed_speed'):
+            raise ValueError('unknown opponent_input_mode')
+        self.point_mode = mode == 'point_fixed_speed'
+        if self.point_mode and not 0 <= self.fixed_speed <= speed:
+            raise ValueError('point_fixed_speed requires opponent_speed_mps within [0, max_speed_mps]')
+        opponent_topic = point_topic if self.point_mode else self.get_parameter('opponent_odom').value
+        inputs = [self.get_parameter('ego_odom').value, opponent_topic]
         self.frames = [self.get_parameter(name).value for name in ('ego_body_frame', 'opponent_body_frame')]
         if not all(inputs + self.frames) or len(set(inputs)) != 2 or len(set(self.frames)) != 2:
-            raise ValueError('two distinct odometry topics and body frames are required')
+            raise ValueError('two distinct input topics and body frames are required')
 
         self.geometry = load_geometry(
             self.get_parameter('geometry_dir').value, self.get_parameter('map_yaml').value,
@@ -68,7 +77,7 @@ class LiveRelativeState(Node):
         self.publisher = self.create_publisher(RelativeState, 'relative_state', 1)
         for index, topic in enumerate(inputs):
             self.create_subscription(
-                Odometry, topic, lambda msg, i=index: self.receive(i, msg), qos_profile_sensor_data)
+                PointStamped if index == 1 and self.point_mode else Odometry, topic, lambda msg, i=index: self.receive(i, msg), qos_profile_sensor_data)
         self.steering = None
         steering_topic = self.get_parameter('steering_topic').value
         if steering_topic:
@@ -112,7 +121,18 @@ class LiveRelativeState(Node):
 
     def project(self, index, message, now):
         try:
-            x, y, yaw, speed = read_odometry(message, self.frames[index])
+            if isinstance(message, PointStamped):
+                if message.header.frame_id != 'map':
+                    raise ValueError('frame_mismatch')
+                x, y = message.point.x, message.point.y
+                projection = self.geometry.to_frenet((x, y))
+                if not projection['valid']:
+                    raise ValueError(projection['reason'])
+                yaw, speed = projection['psi_reference'], self.fixed_speed
+                source = VehicleState.SPEED_FIXED
+            else:
+                x, y, yaw, speed = read_odometry(message, self.frames[index])
+                source = VehicleState.SPEED_ODOM
         except ValueError as exc:
             return VehicleState(), None, str(exc)
         projected = self.trackers[index].update(
@@ -124,7 +144,7 @@ class LiveRelativeState(Node):
         return VehicleState(
             pose=Pose2D(x=x, y=y, theta=yaw), speed_mps=speed, s_m=projected['s_wrapped'],
             d_m=projected['d'], e_psi_rad=projected['e_psi'], jacobian=projected['jacobian'],
-            pose_stamp=stamp, speed_stamp=stamp, valid=True, speed_source=VehicleState.SPEED_ODOM,
+            pose_stamp=stamp, speed_stamp=stamp, valid=True, speed_source=source,
         ), projected['s_unwrapped'], ''
 
     def observe(self):
@@ -138,12 +158,13 @@ class LiveRelativeState(Node):
         unavailable = [name for name, stamp in zip(('ego', 'opponent'), stamps)
                        if stamp <= 0 or not 0 <= now - stamp <= self.age * 1e9]
         if unavailable:
-            msg.reason = 'missing_or_stale_odometry:' + ','.join(unavailable)
+            prefix = 'missing_or_stale_input:' if self.point_mode else 'missing_or_stale_odometry:'
+            msg.reason = prefix + ','.join(unavailable)
         elif any(stamp <= last for stamp, last in zip(stamps, self.consumed)):
             # The second half of the next pair can arrive on the next DDS callback.
             return
         elif abs(stamps[0] - stamps[1]) > self.skew * 1e9:
-            msg.reason = 'odometry_pair_skew'
+            msg.reason = 'input_pair_skew' if self.point_mode else 'odometry_pair_skew'
         else:
             self.consumed = stamps
             msg.header.stamp = self.latest[stamps.index(max(stamps))].header.stamp
