@@ -12,6 +12,10 @@ import yaml
 from overtaking_ros2.map_assets import verify_bundle
 
 
+# Used only when the opponent publishes positions with an assumed forward speed.
+DEFAULT_OPPONENT_SPEED_MPS = 0.6
+
+
 def nodes(context):
     value = lambda name: LaunchConfiguration(name).perform(context)
     root, map_id, bundle_id = Path(value('maps_root')), value('map_id'), value('bundle_id')
@@ -47,6 +51,8 @@ def nodes(context):
             geometry_id=geometry_id, geometry_dir=str(bundle / 'geometry'),
             map_yaml=str(bundle / manifest['map_yaml']), ego_body_frame=frame,
             opponent_body_frame=other, ego_odom=value('ego_odom'), opponent_odom=value('opponent_odom'),
+            opponent_input_mode=value('opponent_input_mode'), opponent_point_topic=value('opponent_point_topic'),
+            opponent_speed_mps=float(value('opponent_speed_mps')),
             steering_topic=value('steering_topic'), max_speed_mps=float(value('max_tracking_speed_mps')))))
     return actions
 
@@ -57,7 +63,8 @@ def generate_launch_description():
         model_file=str(share / 'config/vehicle_model.yaml'), ego_body_frame='base_link',
         opponent_body_frame='opponent/base_link', ego_odom='/overtaking/input/ego_odom',
         opponent_odom='/overtaking/input/opponent_odom', steering_topic='/overtaking/input/steering',
-        start_relative_state='true', max_tracking_speed_mps='3.0')
+        opponent_input_mode='odometry', opponent_point_topic='/overtaking/input/opponent_point',
+        opponent_speed_mps=str(DEFAULT_OPPONENT_SPEED_MPS), start_relative_state='true', max_tracking_speed_mps='3.0')
     return LaunchDescription([DeclareLaunchArgument(k, default_value=v,
         **({'choices': ['true', 'false']} if k == 'start_relative_state' else {}))
         for k, v in defaults.items()] + [OpaqueFunction(function=nodes)])

@@ -23,14 +23,14 @@ ros2 launch overtaking_ros2 vehicle.launch.py
 | 節點 | 讀取或訂閱 | 任務與發布 | 尚需車上確認 |
 |---|---|---|---|
 | `map_assets` | 安裝好的地圖資產與固定 SHA-256 | 啟動時驗證檔案並發布 `map_assets` 的地圖、幾何與安全域識別碼 | 定位使用的地圖、原點與方向一致，完成實際賽道驗證 |
-| `relative_state` | 兩車 `Odometry`、自車 `SteeringState` | 對齊量測時間，投影至 Frenet 座標，發布 `relative_state`，包含間距、相對速度、量測有效性與原因 | 自車與對車的實際發布者、轉向與側向速度來源，見下節 |
+| `relative_state` | 自車里程計與轉向回授、對車里程計或位置點 | 對齊量測時間，投影至 Frenet 座標，發布 `relative_state`，包含間距、相對速度、量測有效性與原因 | 自車與對車的實際發布者、轉向與側向速度來源，見下節 |
 | `path_generation` | `map_assets`、`relative_state`、`planning_policy` | 對同一筆狀態生成五個候選槽位，依序檢查安全域、曲率與三圓車身，發布 `candidate_paths` 與各槽位的有效性及原因 | 量測車上延遲與車身尺寸 |
 | `overtaking_decision` | `map_assets`、`relative_state`、`candidate_paths` | 發布 `planning_policy` 指定中心線或回正策略，使用原有單軌預測、車對車及車對牆碰撞檢查，決定巡航、超車、跟車、回正或停止。發布 `target_path` | 校正模型及轉向延遲，量測截止時間內成功選路比例 |
 | `pure_pursuit` | `target_path`、TF 的 `map → ego_body_frame` | 沿所選點列取前視點，發布 `/overtaking/drive` 與 `/pure_pursuit/target_marker` | 輪台核對正負號、轉向上限、底盤仲裁與急停 |
 
 ```mermaid
 flowchart LR
-  O[兩車里程計與自車轉向回授] --> R[relative_state]
+  O[自車里程計與轉向回授、對車里程計或位置點] --> R[relative_state]
   M[map_assets] --> G[path_generation]
   M --> D[overtaking_decision]
   R --> G
@@ -39,7 +39,7 @@ flowchart LR
   G -->|candidate_paths| D
   D -->|target_path 點列與速度| P[pure_pursuit]
   TF[自車 TF] --> P
-  P -->|AckermannDriveStamped| C[/overtaking/drive]
+  P -->|AckermannDriveStamped| C["/overtaking/drive"]
 ```
 
 ## relative_state 的訊息格式與待確認接線
@@ -48,10 +48,27 @@ flowchart LR
 |---|---|---|
 | `/overtaking/input/ego_odom` | `nav_msgs/msg/Odometry`。pose 在 `map`，child 預設 `base_link`。twist 在車體座標，`linear.x/y` 為前向／側向速度 m/s，`angular.z` 為偏航角速度 rad/s | 定位與速度的時間對齊、車體參考點與 TF 一致。VESC 若只量到前向速度，側速須由估測器提供。不可把未量測欄位的預設零值當成有效量測 |
 | `/overtaking/input/opponent_odom` | 同型別，pose 在同一 `map`，child 預設 `opponent/base_link`，提供前向速度 | 對車定位來源、車體參考點、時鐘同步、遺失偵測 |
+| `/overtaking/input/opponent_point` | 位置模式使用 `geometry_msgs/msg/PointStamped`，`frame_id=map`，x、y 為前車車體原點的位置（m），z 填 0 | 兩車地圖原點、方向、尺度與定位標記到車體原點的偏移 |
 | `/overtaking/input/steering` | `overtaking_msgs/msg/SteeringState`。ego 車體 frame、量測時間、實際前輪角、仲裁後保持的指令、最近兩個 10 ms 模型步的延遲輸入（新到舊），以及 50 ms 控制週期內的相位 0–4 | 轉角回授／估測、指令歷史、相位與實際延遲。所有角度使用 rad、左轉為正，須在同一時基對齊 |
 | `/overtaking/relative_state` | `overtaking_msgs/msg/RelativeState`。包含 state ID、geometry ID、兩車時間戳、Frenet 狀態、對車狀態與 `rollout_valid` | 若由別人完成整合，可直接發布此格式，且只有一個發布者。可用 `ros2 interface show overtaking_msgs/msg/RelativeState` 看完整欄位 |
 
 內建節點以 20 Hz 檢查最新量測，接受齡期 150 ms 以內、兩車時間差 30 ms 以內的新資料對。初次定位假設兩車相隔小於半圈，再以展開的弧長跨圈追蹤。`delta_s_unwrapped_m` 正值代表對車在前。兩車定位齊全時即可看候選路徑。轉向回授缺少、過期或未對齊時，決策輸出 `STOP`。遇到定位跳躍造成 `reinitialization_required`，先確認兩車位置，再重新啟動以建立新追蹤序列。
+
+### 前車只提供位置時的接法
+
+預設 `opponent_input_mode:=odometry`。位置模式的固定車速參數為 `opponent_speed_mps`，單位 m/s。預設值 **0.6** 集中在 [vehicle.launch.py](launch/vehicle.launch.py) 開頭的 `DEFAULT_OPPONENT_SPEED_MPS`。使用預設速度只需執行 `ros2 launch overtaking_ros2 vehicle.launch.py opponent_input_mode:=point_fixed_speed`。單次實驗可在命令開頭設定速度並覆寫預設值。
+
+```bash
+OPPONENT_SPEED_MPS=0.45
+ros2 launch overtaking_ros2 vehicle.launch.py \
+  opponent_input_mode:=point_fixed_speed \
+  opponent_point_topic:=/overtaking/input/opponent_point \
+  opponent_speed_mps:="$OPPONENT_SPEED_MPS"
+```
+
+前車每次定位後發布一筆 `PointStamped`，以專用 topic 標示前車身分。`header.stamp` 填位置的原始量測時間，例如相機曝光時間。兩台電腦採系統時間（`use_sim_time=false`），以後車為時鐘基準，前車用 chrony 同步。舊位置應保留原始時間戳。後車以自己的 odometry 量測時間配對，沿用上列 150 ms 齡期及 30 ms 時差限制。輸出保留雙方的 `pose_stamp`，有效資料對的外層時間取較晚者。
+
+位置模式將實測 x、y 投影到賽道，保留橫向偏移 d，以當地中線正向切線估計車頭方向。前車速度設定須有限且介於 0 與 `max_tracking_speed_mps` 之間，`opponent.speed_source=SPEED_FIXED`（3），`speed_stamp` 表示此設定套用到哪一筆位置。若前車仍持續發布位置但實際減速，預測仍使用設定速度。後車的里程計與轉向回授依上表接入。
 
 ## 地圖、選路與更新頻率
 
@@ -87,4 +104,5 @@ ros2 topic echo /overtaking/drive --field drive
 
 ```bash
 ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=76 python3 src/overtaking_ros2/test/check_vehicle_launch.py
+ROS_LOCALHOST_ONLY=1 ROS_DOMAIN_ID=76 python3 src/overtaking_ros2/test/check_vehicle_launch.py --point-fixed-speed
 ```
