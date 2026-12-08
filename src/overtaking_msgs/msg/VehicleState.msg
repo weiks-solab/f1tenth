@@ -22,3 +22,4 @@ builtin_interfaces/Time pose_stamp
 builtin_interfaces/Time speed_stamp
 bool valid
 uint8 speed_source
+bool static_projection_matches

@@ -4,6 +4,9 @@ import math
 from uuid import uuid4
 
 from f1tenth_overtaking_core.geometry import FrenetTracker, TrackingOptions, load_geometry
+from f1tenth_overtaking_core.overtaking.millimetre_domain import MillimetreDomain
+from f1tenth_overtaking_core.overtaking.reference_lookup import get_reference_lookup
+from f1tenth_overtaking_core.runtime import reclaim_startup_gc_garbage
 from geometry_msgs.msg import PointStamped, Pose2D
 from nav_msgs.msg import Odometry
 from overtaking_msgs.msg import RelativeState, SteeringState, VehicleState
@@ -35,7 +38,7 @@ def read_odometry(message, frame):
 class LiveRelativeState(Node):
     def __init__(self):
         super().__init__('relative_state')
-        for name in ('geometry_dir', 'map_yaml', 'geometry_id', 'ego_odom', 'opponent_odom',
+        for name in ('geometry_dir', 'map_yaml', 'geometry_id', 'domain_dir', 'ego_odom', 'opponent_odom',
                      'ego_body_frame', 'opponent_body_frame', 'steering_topic'):
             self.declare_parameter(name, '')
         self.declare_parameter('max_age_s', 0.15)
@@ -65,9 +68,17 @@ class LiveRelativeState(Node):
             inspect=True)
         if self.get_parameter('geometry_id').value != self.geometry.geometry_id:
             raise ValueError('unexpected geometry ID')
+        domain_dir = self.get_parameter('domain_dir').value
+        domain = MillimetreDomain.load(domain_dir, self.geometry) if domain_dir else None
+        lookup = get_reference_lookup(self.geometry, domain=domain)
+        # Compile the grid-ray kernels and warm lookup before accepting the first timed pose.
+        reference = lookup.reference(0.)
+        self.geometry.to_frenet(reference["xy"], yaw=reference["psi"])
+        self.geometry.projection_candidates(reference["xy"], yaw=reference["psi"])
         options = TrackingOptions(max_pose_age_s=self.age, max_speed_mps=speed)
         self.trackers = [FrenetTracker(self.geometry, options, source_reference=frame)
                          for frame in self.frames]
+        reclaim_startup_gc_garbage(freeze_survivors=True)
         self.latest = [None, None]
         self.consumed = [-1, -1]
         self.seen_opponent = False
@@ -145,6 +156,7 @@ class LiveRelativeState(Node):
             pose=Pose2D(x=x, y=y, theta=yaw), speed_mps=speed, s_m=projected['s_wrapped'],
             d_m=projected['d'], e_psi_rad=projected['e_psi'], jacobian=projected['jacobian'],
             pose_stamp=stamp, speed_stamp=stamp, valid=True, speed_source=source,
+            static_projection_matches=bool(projected.get('static_projection_matches', False)),
         ), projected['s_unwrapped'], ''
 
     def observe(self):

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Adapted from f1tenth_benchmarks at 008907f3826ddf486f88dcd6079aa6d4c240084e.
+# Adapted from f1tenth_benchmarks 9b24294.
 """Optional time-budgeted B-spline repair of failed mm candidates 2 and 4.
 
 The existing reference C3 is never replaced. Deadline checks are cooperative:
@@ -13,9 +13,200 @@ import numpy as np
 from scipy.interpolate import BSpline, PPoly
 from scipy.optimize import minimize
 
+from ..runtime import numba_cache_enabled
+
+try:
+    from numba import njit as _njit
+except ImportError:  # pragma: no cover - pure Python fallback
+    _njit = None
+
 from .robust_adaptive_paths import _basis, curvature_jacobian
 from .constrained_adaptive_paths import evaluate_path_smoothness
 from .domain_generator import DomainGenerator
+
+
+_BASIS_GRID_CACHE = {}
+_NUMBA_CACHE = numba_cache_enabled()
+
+
+if _njit is not None:
+    @_njit(cache=_NUMBA_CACHE)
+    def _eval_ppoly_val_numba(c, x, pts):
+        """Exact Horner evaluation of a 1D PPoly at sorted points in [x[0], x[-1]]."""
+        deg = c.shape[0] - 1
+        n_int = c.shape[1]
+        n = pts.shape[0]
+        out = np.empty(n, dtype=np.float64)
+        seg = 0
+        for i in range(n):
+            xi = pts[i]
+            while seg + 1 < n_int and xi >= x[seg + 1]:
+                seg += 1
+            dx = xi - x[seg]
+            val = c[0, seg]
+            for j in range(1, deg + 1):
+                val = val * dx + c[j, seg]
+            out[i] = val
+        return out
+
+    @_njit(cache=_NUMBA_CACHE)
+    def _eval_ppoly_012_numba(c, x, pts):
+        """Exact single-pass Horner evaluation of value, 1st and 2nd derivatives of 1D PPoly."""
+        deg = c.shape[0] - 1
+        n_int = c.shape[1]
+        n = pts.shape[0]
+        d = np.empty(n, dtype=np.float64)
+        p = np.empty(n, dtype=np.float64)
+        q = np.empty(n, dtype=np.float64)
+        seg = 0
+        for i in range(n):
+            xi = pts[i]
+            while seg + 1 < n_int and xi >= x[seg + 1]:
+                seg += 1
+            dx = xi - x[seg]
+            # Simultaneous Horner for val, d/dx, d^2/dx^2
+            v = c[0, seg]
+            dv = 0.0
+            ddv = 0.0
+            for j in range(1, deg + 1):
+                ddv = ddv * dx + 2.0 * dv
+                dv = dv * dx + v
+                v = v * dx + c[j, seg]
+            d[i] = v
+            p[i] = dv
+            q[i] = ddv
+        return d, p, q
+
+    @_njit(cache=_NUMBA_CACHE)
+    def _slsqp_constraints_numba(B, D1, D2, c, k, kp, lower, upper, slope_limit, curvature_limit, out):
+        n = k.shape[0]
+        m = c.shape[0]
+        for i in range(n):
+            di = 0.0
+            pi = 0.0
+            qi = 0.0
+            for j in range(m):
+                cj = c[j]
+                di += B[i, j] * cj
+                pi += D1[i, j] * cj
+                qi += D2[i, j] * cj
+            ki = k[i]
+            kpi = kp[i]
+            J = 1.0 - ki * di
+            W = J * J + pi * pi
+            num = J * (ki * J + qi) + pi * (kpi * di + 2.0 * ki * pi)
+            denom = W * math.sqrt(W)
+            if denom < 1e-15:
+                denom = 1e-15
+            curv = num / denom
+            out[i] = di - lower[i]
+            out[n + i] = upper[i] - di
+            out[2 * n + i] = slope_limit - pi
+            out[3 * n + i] = slope_limit + pi
+            out[4 * n + i] = J - 0.2
+            out[5 * n + i] = curvature_limit - curv
+            out[6 * n + i] = curvature_limit + curv
+        return out
+
+    @_njit(cache=_NUMBA_CACHE)
+    def _slsqp_curv_jac_numba(B, D1, D2, c, k, kp, jac_out):
+        n = k.shape[0]
+        m = c.shape[0]
+        off5 = 5 * n
+        off6 = 6 * n
+        for i in range(n):
+            di = 0.0
+            pi = 0.0
+            qi = 0.0
+            for j in range(m):
+                cj = c[j]
+                di += B[i, j] * cj
+                pi += D1[i, j] * cj
+                qi += D2[i, j] * cj
+            ki = k[i]
+            kpi = kp[i]
+            J = 1.0 - ki * di
+            W = J * J + pi * pi
+            N = J * (ki * J + qi) + pi * (kpi * di + 2.0 * ki * pi)
+            sw = math.sqrt(W)
+            raw = W * sw
+            denom = raw if raw > 1e-15 else 1e-15
+            nd = -2.0 * ki * ki * J - ki * qi + kpi * pi
+            np_ = kpi * di + 4.0 * ki * pi
+            nq = J
+            if raw > 1e-15:
+                factor = 3.0 * N / (W * W * sw)
+            else:
+                factor = 0.0
+            a = nd / denom + factor * ki * J
+            b = np_ / denom - factor * pi
+            z = nq / denom
+            for j in range(m):
+                cj_val = a * B[i, j] + b * D1[i, j] + z * D2[i, j]
+                jac_out[off5 + i, j] = -cj_val
+                jac_out[off6 + i, j] = cj_val
+        return jac_out
+else:
+    _eval_ppoly_val_numba = None
+    _eval_ppoly_012_numba = None
+    _slsqp_constraints_numba = None
+    _slsqp_curv_jac_numba = None
+
+
+_NUMBA_WARMED_UP = False
+
+
+def _warmup_numba_kernels():
+    """Compile the four B-spline repair Numba kernels once per process.
+
+    `BudgetedDomainGenerator.__call__` enforces a cooperative wall-clock
+    `budget_s` starting on entry. Without compiling these `@njit` kernels in
+    `__init__` before the deadline clock starts, a cold first call on slower
+    CPUs (e.g. Jetson edge boards) spends >0.5 s in LLVM compilation inside
+    the budget window and falsely times out repair.
+    """
+    global _NUMBA_WARMED_UP
+    if _NUMBA_WARMED_UP or _njit is None:
+        return
+    c = np.zeros((2, 1), dtype=np.float64)
+    x = np.array([0.0, 1.0], dtype=np.float64)
+    pts = np.array([0.0, 0.5], dtype=np.float64)
+    _eval_ppoly_val_numba(c, x, pts)
+    _eval_ppoly_012_numba(c, x, pts)
+    B = np.zeros((2, 2), dtype=np.float64)
+    coef = np.zeros(2, dtype=np.float64)
+    k = np.zeros(2, dtype=np.float64)
+    lo = np.full(2, -1.0, dtype=np.float64)
+    hi = np.full(2, 1.0, dtype=np.float64)
+    con_buf = np.empty(14, dtype=np.float64)
+    jac_buf = np.zeros((14, 2), dtype=np.float64)
+    _slsqp_constraints_numba(B, B, B, coef, k, k, lo, hi, 1.0, 1.0, con_buf)
+    _slsqp_curv_jac_numba(B, B, B, coef, k, k, jac_buf)
+    _NUMBA_WARMED_UP = True
+
+
+def _cached_uniform_basis(length, n_basis=8):
+    key = (float(length), int(n_basis))
+    entry = _BASIS_GRID_CACHE.get(key)
+    if entry is None:
+        basis = _basis(length, n_basis)
+        sites = np.linspace(0., length, math.ceil(length / .05) + 1)
+        B = np.ascontiguousarray(basis(sites, nu=0), dtype=np.float64)
+        D1 = np.ascontiguousarray(basis(sites, nu=1), dtype=np.float64)
+        D2 = np.ascontiguousarray(basis(sites, nu=2), dtype=np.float64)
+        D3 = np.ascontiguousarray(basis(sites, nu=3), dtype=np.float64)
+        E = np.ascontiguousarray(
+            np.stack([basis(0.), basis(0., nu=1), basis(length), basis(length, nu=1)]),
+            dtype=np.float64,
+        )
+        E_pinv = np.ascontiguousarray(E.T @ np.linalg.inv(E @ E.T), dtype=np.float64)
+        B_pinv = np.ascontiguousarray(np.linalg.pinv(B), dtype=np.float64)
+        H = np.ascontiguousarray(B.T @ B + 2 * D2.T @ D2 + .2 * D3.T @ D3, dtype=np.float64)
+        entry = (basis, sites, B, D1, D2, D3, E, E_pinv, B_pinv, H)
+        if len(_BASIS_GRID_CACHE) >= 16:
+            _BASIS_GRID_CACHE.clear()
+        _BASIS_GRID_CACHE[key] = entry
+    return entry
 
 
 class RepairDeadline(Exception):
@@ -48,20 +239,42 @@ class RequestValidator:
         coefficients = np.asarray(spline.c)
         if not np.isfinite(coefficients).all():
             return dict(valid=False, reason='nonfinite_coefficients', refinement_distances_m=[])
-        endpoint = np.array([spline(0.), spline(0., nu=1), spline(self.length), spline(self.length, nu=1)])
+        pp = PPoly.from_spline(spline)
+        use_ppoly_numba = (_eval_ppoly_012_numba is not None and _eval_ppoly_val_numba is not None)
+        if use_ppoly_numba:
+            nz = np.diff(pp.x) > 0.0
+            if nz.any():
+                pp_c = np.ascontiguousarray(pp.c[:, nz], dtype=np.float64)
+                pp_x = np.ascontiguousarray(np.r_[pp.x[:-1][nz], pp.x[-1]], dtype=np.float64)
+            else:
+                use_ppoly_numba = False
+        if use_ppoly_numba:
+            d_end, p_end, _ = _eval_ppoly_012_numba(pp_c, pp_x, np.array([0., self.length], dtype=np.float64))
+            endpoint = np.array([d_end[0], p_end[0], d_end[1], p_end[1]])
+        else:
+            endpoint = np.array([spline(0.), spline(0., nu=1), spline(self.length), spline(self.length, nu=1)])
         expected = np.array([self.start['d'], self.start['d_prime'], target, 0.])
         endpoint_error = float(np.max(abs(endpoint-expected)))
-        d_edges = spline(self.edges)
+        if use_ppoly_numba:
+            d_edges = _eval_ppoly_val_numba(pp_c, pp_x, np.ascontiguousarray(self.edges, dtype=np.float64))
+        else:
+            d_edges = spline(self.edges)
         low, high = np.minimum(d_edges[:-1], d_edges[1:]), np.maximum(d_edges[:-1], d_edges[1:])
-        roots = PPoly.from_spline(spline).derivative().roots(extrapolate=False)
+        roots = pp.derivative().roots(extrapolate=False)
         roots = roots[np.isfinite(roots) & (roots > 0.) & (roots < self.length)]
         if len(roots):
+            roots = np.sort(roots)
             indices = np.clip(np.searchsorted(self.edges, roots, side='right')-1, 0, len(low)-1)
-            np.minimum.at(low, indices, spline(roots))
-            np.maximum.at(high, indices, spline(roots))
+            r_vals = (_eval_ppoly_val_numba(pp_c, pp_x, np.ascontiguousarray(roots, dtype=np.float64))
+                      if use_ppoly_numba else spline(roots))
+            np.minimum.at(low, indices, r_vals)
+            np.maximum.at(high, indices, r_vals)
         slack = np.minimum(low-self.lower, self.upper-high)
         guard()
-        d, p, q = [spline(self.sites, nu=i) for i in range(3)]
+        if use_ppoly_numba:
+            d, p, q = _eval_ppoly_012_numba(pp_c, pp_x, np.ascontiguousarray(self.sites, dtype=np.float64))
+        else:
+            d, p, q = [spline(self.sites, nu=i) for i in range(3)]
         jacobian, curvature = evaluate_path_smoothness(d, p, q, self.k, self.kp)
         guard()
         finite = bool(np.isfinite(d+p+q+jacobian+curvature).all() and np.isfinite(slack).all())
@@ -90,55 +303,97 @@ class RequestValidator:
                     min_jacobian=min_jacobian, refinement_distances_m=sorted(set(refinement)))
 
 
-def fit_once(domain, start, target, basis, sites, slope_limit, curvature_limit, guard, seed=None):
+def fit_once(domain, start, target, basis, sites, slope_limit, curvature_limit, guard, seed=None, *,
+             precomputed=None):
     """One constrained SLSQP start using V5.2's objective and Jacobian formulas."""
     guard()
-    B, D1, D2, D3 = [basis(sites, nu=i) for i in range(4)]
+    length = float(sites[-1])
+    if precomputed is not None:
+        B, D1, D2, D3, E, E_pinv, B_pinv, H = precomputed
+    else:
+        B = np.ascontiguousarray(basis(sites, nu=0), dtype=np.float64)
+        D1 = np.ascontiguousarray(basis(sites, nu=1), dtype=np.float64)
+        D2 = np.ascontiguousarray(basis(sites, nu=2), dtype=np.float64)
+        D3 = np.ascontiguousarray(basis(sites, nu=3), dtype=np.float64)
+        E = np.ascontiguousarray(
+            np.stack([basis(0.), basis(0., nu=1), basis(length), basis(length, nu=1)]),
+            dtype=np.float64,
+        )
+        E_pinv = None
+        B_pinv = None
+        H = np.ascontiguousarray(B.T@B+2*D2.T@D2+.2*D3.T@D3, dtype=np.float64)
     source = start['s']+sites
     rows = np.stack([domain.indices(source+offset) for offset in (-1e-9, 0., 1e-9)])
     # A knot on a road-cell face must satisfy BOTH adjacent rectangles.
     # Using only floor(s/h) can leave a tiny violation on the departing cell.
-    lower = domain.arrays['lower'][rows].max(axis=0)
-    upper = domain.arrays['upper'][rows].min(axis=0)
+    lower = np.ascontiguousarray(domain.arrays['lower'][rows].max(axis=0), dtype=np.float64)
+    upper = np.ascontiguousarray(domain.arrays['upper'][rows].min(axis=0), dtype=np.float64)
     if not np.isfinite(lower+upper).all() or np.any(lower >= upper):
         return np.zeros(basis.c.shape[1]), dict(solver_success=False, solver_constraints_accepted=False,
             iterations=0, status=-1, message='incompatible_road_intervals')
     k, kp = domain.reference(start['s']+sites)
-    length = float(sites[-1])
-    E = np.stack([basis(0.), basis(0., nu=1), basis(length), basis(length, nu=1)])
-    rhs = np.array([start['d'], start['d_prime'], target, 0.])
+    k = np.ascontiguousarray(k, dtype=np.float64)
+    kp = np.ascontiguousarray(kp, dtype=np.float64)
+    rhs = np.array([start['d'], start['d_prime'], target, 0.], dtype=np.float64)
     u = sites/length
     first_fraction = np.clip((start['d']-lower[0])/(upper[0]-lower[0]), 0., 1.)
     last_fraction = np.clip((target-lower[-1])/(upper[-1]-lower[-1]), 0., 1.)
     blend = 3*u*u-2*u*u*u
     preferred = lower+((1-blend)*first_fraction+blend*last_fraction)*(upper-lower)
-    H = B.T@B+2*D2.T@D2+.2*D3.T@D3
     linear = B.T@preferred
     if seed is None:
-        initial = np.linalg.lstsq(B, preferred, rcond=None)[0]
+        initial = B_pinv@preferred if B_pinv is not None else np.linalg.lstsq(B, preferred, rcond=None)[0]
     else:
-        initial = np.asarray(seed).copy()
-    initial += E.T@np.linalg.solve(E@E.T, rhs-E@initial)
+        initial = np.asarray(seed, dtype=np.float64).copy()
+    if E_pinv is not None:
+        initial = initial + E_pinv@(rhs-E@initial)
+    else:
+        initial += E.T@np.linalg.solve(E@E.T, rhs-E@initial)
+
+    n_sites = len(sites)
+    inv_n = 1.0 / n_sites
 
     def objective(c):
         guard()
-        return float((c@H@c-2*linear@c)/len(sites))
+        return float((c@H@c-2*linear@c)*inv_n)
 
     def gradient(c):
         guard()
-        return 2*(H@c-linear)/len(sites)
+        return 2*(H@c-linear)*inv_n
 
-    def constraints(c):
-        guard()
-        d, p, q = B@c, D1@c, D2@c
-        jacobian, curvature = evaluate_path_smoothness(d, p, q, k, kp)
-        return np.r_[d-lower, upper-d, slope_limit-p, slope_limit+p, jacobian-.2,
-                     curvature_limit-curvature, curvature_limit+curvature]
+    if _slsqp_constraints_numba is not None and _slsqp_curv_jac_numba is not None:
+        con_buf = np.empty(7 * n_sites, dtype=np.float64)
+        jac_buf = np.empty((7 * n_sites, B.shape[1]), dtype=np.float64)
+        jac_buf[0:n_sites] = B
+        jac_buf[n_sites:2*n_sites] = -B
+        jac_buf[2*n_sites:3*n_sites] = -D1
+        jac_buf[3*n_sites:4*n_sites] = D1
+        jac_buf[4*n_sites:5*n_sites] = -k[:, None] * B
 
-    def constraint_jac(c):
-        guard()
-        curvature = curvature_jacobian(B, D1, D2, c, k, kp)
-        return np.vstack([B, -B, -D1, D1, -k[:, None]*B, -curvature, curvature])
+        def constraints(c):
+            guard()
+            return _slsqp_constraints_numba(
+                B, D1, D2, np.ascontiguousarray(c, dtype=np.float64),
+                k, kp, lower, upper, float(slope_limit), float(curvature_limit), con_buf,
+            ).copy()
+
+        def constraint_jac(c):
+            guard()
+            return _slsqp_curv_jac_numba(
+                B, D1, D2, np.ascontiguousarray(c, dtype=np.float64), k, kp, jac_buf,
+            ).copy()
+    else:
+        def constraints(c):
+            guard()
+            d, p, q = B@c, D1@c, D2@c
+            jacobian, curvature = evaluate_path_smoothness(d, p, q, k, kp)
+            return np.r_[d-lower, upper-d, slope_limit-p, slope_limit+p, jacobian-.2,
+                         curvature_limit-curvature, curvature_limit+curvature]
+
+        def constraint_jac(c):
+            guard()
+            curvature = curvature_jacobian(B, D1, D2, c, k, kp)
+            return np.vstack([B, -B, -D1, D1, -k[:, None]*B, -curvature, curvature])
 
     result = minimize(objective, initial, jac=gradient, method='SLSQP', callback=guard,
         constraints=[dict(type='eq', fun=lambda c: E@c-rhs, jac=lambda c:E),
@@ -184,6 +439,8 @@ class BudgetedDomainGenerator(DomainGenerator):
         self.warm_start_mode = warm_start_mode
         self.previous = {}
         self.requests = 0
+        # Pre-compile Numba repair kernels outside any cooperative `budget_s` clock.
+        _warmup_numba_kernels()
 
     def __call__(self, geometry, x, y, yaw, **settings):
         started = perf_counter()
@@ -217,13 +474,14 @@ class BudgetedDomainGenerator(DomainGenerator):
         current_position = 0
         try:
             validator = RequestValidator(self.domain, start, length, settings['max_slope'], effective_limit, deadline)
-            basis = _basis(length, 8)
+            basis, base_sites, B0, D10, D20, D30, E0, E0_pinv, B0_pinv, H0 = _cached_uniform_basis(length, 8)
+            base_precomputed = (B0, D10, D20, D30, E0, E0_pinv, B0_pinv, H0)
             for position, index in enumerate(wanted):
                 current_position = position
                 deadline()
                 path = result['paths'][index]
                 target = path['requested_target_d']
-                sites = np.linspace(0., length, math.ceil(length/.05)+1)
+                sites = base_sites
                 cached = self.previous.get(index)
                 seed = None
                 if cached and cached['length'] == length and ((start['s']-cached['s']) % self.domain.length) < .5:
@@ -234,7 +492,8 @@ class BudgetedDomainGenerator(DomainGenerator):
                         deadline()
                 for refinement in range(3):
                     coefficients, diagnostic = fit_once(self.domain, start, target, basis, sites,
-                        settings['max_slope'], effective_limit, deadline, seed)
+                        settings['max_slope'], effective_limit, deadline, seed,
+                        precomputed=base_precomputed if refinement == 0 else None)
                     diagnostic.update(candidate_id=index+1, refinement=refinement,
                                       warm_start=seed is not None, constraint_points=len(sites))
                     details['attempts'].append(diagnostic)
@@ -248,7 +507,9 @@ class BudgetedDomainGenerator(DomainGenerator):
                         independent = validator.check(BSpline(basis.t.copy(), coefficients.copy(), basis.k), target, deadline)
                         if not independent['valid']:
                             break
-                        reference = geometry.reference(start['s'])
+                        from .reference_lookup import get_reference_lookup
+                        lookup = get_reference_lookup(geometry, domain=self.domain)
+                        reference = lookup.reference(start['s']) if lookup is not None else geometry.reference(start['s'])
                         d0, p0 = float(spline(0.)), float(spline(0., nu=1))
                         tangent = reference['tangent']
                         first = dict(x=reference['xy'][0]-d0*tangent[1],

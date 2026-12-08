@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from f1tenth_benchmarks 9b24294.
 """Three discs cover three equal rectangular strips of the body.
 
 Map collision uses occupied pixel *squares*, not pixel-centre distances.
@@ -7,6 +9,114 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
+
+from ..runtime import numba_cache_enabled
+
+try:
+    from numba import njit
+except ImportError:  # pragma: no cover - pure Python fallback
+    njit = None
+
+_NUMBA_CACHE = numba_cache_enabled()
+
+if njit is not None:
+    @njit(cache=_NUMBA_CACHE)
+    def _points_intersect_occupied_numba(points, occupied, res, radius):
+        h, w = occupied.shape
+        r2 = radius * radius + 1e-14
+        w_res = w * res
+        h_res = h * res
+        for idx in range(points.shape[0]):
+            x = points[idx, 0]
+            y = points[idx, 1]
+            if x - radius <= 0.0 or y - radius <= 0.0 or x + radius >= w_res or y + radius >= h_res:
+                return True
+            c0 = int(math.floor((x - radius) / res)) - 1
+            if c0 < 0:
+                c0 = 0
+            c1 = int(math.floor((x + radius) / res))
+            if c1 >= w:
+                c1 = w - 1
+            r0 = int(math.floor((y - radius) / res)) - 1
+            if r0 < 0:
+                r0 = 0
+            r1 = int(math.floor((y + radius) / res))
+            if r1 >= h:
+                r1 = h - 1
+            for row in range(r0, r1 + 1):
+                for col in range(c0, c1 + 1):
+                    if occupied[row, col]:
+                        lx = col * res
+                        ly = row * res
+                        ex = lx - x
+                        if x - (lx + res) > ex:
+                            ex = x - (lx + res)
+                        if ex < 0.0:
+                            ex = 0.0
+                        ey = ly - y
+                        if y - (ly + res) > ey:
+                            ey = y - (ly + res)
+                        if ey < 0.0:
+                            ey = 0.0
+                        if ex * ex + ey * ey <= r2:
+                            return True
+        return False
+
+    @njit(cache=_NUMBA_CACHE)
+    def _first_intersecting_batch_numba(centres_batch, occupied, origin_xy, rot, res, radius):
+        h, w = occupied.shape
+        r2 = radius * radius + 1e-14
+        w_res = w * res
+        h_res = h * res
+        n_poses = centres_batch.shape[0]
+        n_discs = centres_batch.shape[1]
+        ox = origin_xy[0]
+        oy = origin_xy[1]
+        r00 = rot[0, 0]
+        r10 = rot[1, 0]
+        r01 = rot[0, 1]
+        r11 = rot[1, 1]
+        for i in range(n_poses):
+            for k in range(n_discs):
+                dx0 = centres_batch[i, k, 0] - ox
+                dy0 = centres_batch[i, k, 1] - oy
+                x = dx0 * r00 + dy0 * r10
+                y = dx0 * r01 + dy0 * r11
+                if x - radius <= 0.0 or y - radius <= 0.0 or x + radius >= w_res or y + radius >= h_res:
+                    return i
+                c0 = int(math.floor((x - radius) / res)) - 1
+                if c0 < 0:
+                    c0 = 0
+                c1 = int(math.floor((x + radius) / res))
+                if c1 >= w:
+                    c1 = w - 1
+                r0 = int(math.floor((y - radius) / res)) - 1
+                if r0 < 0:
+                    r0 = 0
+                r1 = int(math.floor((y + radius) / res))
+                if r1 >= h:
+                    r1 = h - 1
+                for row in range(r0, r1 + 1):
+                    for col in range(c0, c1 + 1):
+                        if occupied[row, col]:
+                            lx = col * res
+                            ly = row * res
+                            ex = lx - x
+                            if x - (lx + res) > ex:
+                                ex = x - (lx + res)
+                            if ex < 0.0:
+                                ex = 0.0
+                            ey = ly - y
+                            if y - (ly + res) > ey:
+                                ey = y - (ly + res)
+                            if ey < 0.0:
+                                ey = 0.0
+                            if ex * ex + ey * ey <= r2:
+                                return i
+        return -1
+else:  # pragma: no cover
+    _points_intersect_occupied_numba = None
+    _first_intersecting_batch_numba = None
 
 
 @dataclass(frozen=True)
@@ -32,15 +142,15 @@ class ThreeDiscBody:
 
 class OccupancyMap:
     def __init__(self, occupied, resolution, origin):
-        self.occupied = np.asarray(occupied, bool)
-        self.origin = np.asarray(origin, float)
+        self.occupied = np.ascontiguousarray(occupied, dtype=np.bool_)
+        self.origin = np.ascontiguousarray(origin, dtype=np.float64)
         if (self.occupied.ndim != 2 or not self.occupied.size or
                 not math.isfinite(resolution) or resolution <= 0 or
                 self.origin.shape != (3,) or not np.isfinite(self.origin).all()):
             raise ValueError('invalid occupancy map')
-        self.resolution = resolution
+        self.resolution = float(resolution)
         c, s = np.cos(self.origin[2]), np.sin(self.origin[2])
-        self.rotation = np.array([[c, -s], [s, c]])
+        self.rotation = np.ascontiguousarray([[c, -s], [s, c]], dtype=np.float64)
 
     @classmethod
     def from_raster(cls, raster):
@@ -54,9 +164,12 @@ class OccupancyMap:
     def intersects(self, centres, radius):
         if not math.isfinite(radius) or radius < 0:
             raise ValueError('invalid radius')
-        points = (np.asarray(centres) - self.origin[:2]) @ self.rotation
-        if not np.isfinite(points).all():
+        points = np.ascontiguousarray((np.asarray(centres, dtype=np.float64) - self.origin[:2]) @ self.rotation,
+                                      dtype=np.float64)
+        if points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all():
             raise ValueError('invalid centres')
+        if _points_intersect_occupied_numba is not None:
+            return bool(_points_intersect_occupied_numba(points, self.occupied, self.resolution, float(radius)))
         h, w = self.occupied.shape
         res = self.resolution
         for x, y in points:
@@ -72,6 +185,21 @@ class OccupancyMap:
                 if np.any(np.sum(delta*delta, axis=1) <= radius*radius + 1e-14):
                     return True
         return False
+
+    def first_intersecting_pose(self, centres_batch, radius):
+        """Return first pose index intersecting occupied pixel squares, or -1."""
+        if not math.isfinite(radius) or radius < 0:
+            raise ValueError('invalid radius')
+        batch = np.ascontiguousarray(centres_batch, dtype=np.float64)
+        if batch.ndim != 3 or batch.shape[2] != 2 or not np.isfinite(batch).all():
+            raise ValueError('invalid centres')
+        if _first_intersecting_batch_numba is not None:
+            return int(_first_intersecting_batch_numba(
+                batch, self.occupied, self.origin[:2], self.rotation, self.resolution, float(radius)))
+        for idx in range(batch.shape[0]):
+            if self.intersects(batch[idx], radius):
+                return idx
+        return -1
 
 
 def pair_intersects(a, ra, b, rb, clearance=0.):

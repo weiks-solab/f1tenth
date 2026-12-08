@@ -109,7 +109,10 @@ def main():
         assert {(x, '/overtaking') for x in ('map_assets', 'relative_state', 'path_generation',
             'overtaking_decision', 'pure_pursuit')} <= set(n.get_node_names_and_namespaces())
         assert n.count_publishers('/drive') == 0
-        spin(3, True, False)
+        # Cold LLVM compilation can span multiple planning periods.
+        readiness_deadline = time.monotonic() + 45.
+        while not candidates and time.monotonic() < readiness_deadline:
+            spin(.25, True, False)
         assert candidates and not any(s.rollout_valid for s in states)
         assert any(p.reason == 'missing_or_invalid_rollout_feedback' for p in plans)
         assert all(c.drive.speed == 0. for c in commands)
@@ -120,6 +123,7 @@ def main():
             xy, yaw = positions(start_s + .04)
         spin(12, True)
         assert any(s.rollout_valid and abs(s.delta_s_local_m - 2.) < .01 for s in states)
+        assert all(s.ego.static_projection_matches for s in states if s.rollout_valid)
         assert candidates and all([p.candidate_id for p in c.paths] == [1, 2, 3, 4, 5] for c in candidates)
         valid = [p for p in plans if p.mode != p.STOP]
         print('Targets by reason', Counter(p.reason for p in plans), 'candidate batches', len(candidates), flush=True)

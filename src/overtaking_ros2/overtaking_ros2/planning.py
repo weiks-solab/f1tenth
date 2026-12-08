@@ -6,6 +6,7 @@ from f1tenth_overtaking_core.geometry import load_geometry
 from f1tenth_overtaking_core.overtaking.footprint_lookup import FootprintLookup
 from f1tenth_overtaking_core.overtaking.millimetre_domain import MillimetreDomain
 from f1tenth_overtaking_core.overtaking.session import SessionConfig
+from f1tenth_overtaking_core.overtaking.reference_lookup import get_reference_lookup
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 
 from .map_assets import verify_bundle
@@ -32,6 +33,7 @@ def load_assets(node, message, *, load_lookup=False):
     # Bundled Stage B maps support on-car computation with isolated command output.
     geometry = load_geometry(bundle / 'geometry', bundle / manifest['map_yaml'], inspect=True)
     domain = MillimetreDomain.load(bundle / 'domain', geometry, expected_margin=config.safety_margin_m)
+    get_reference_lookup(geometry, domain=domain)
     lookup_file = manifest.get('footprint_lookup')
     lookup = FootprintLookup(geometry, config, bundle / lookup_file) if load_lookup and lookup_file else None
     node.get_logger().info(f'Loaded map {message.map_id}/{message.bundle_id}')
@@ -42,13 +44,28 @@ def stamp_ns(stamp):
     return stamp.sec * 1_000_000_000 + stamp.nanosec
 
 
-def planning_state(vehicle, message, now):
+def planning_state(vehicle, message, now, *, control_step=None):
+    frenet = {
+        'valid': vehicle.valid,
+        's_wrapped': vehicle.s_m,
+        'd': vehicle.d_m,
+        'e_psi': vehicle.e_psi_rad,
+        'jacobian': vehicle.jacobian,
+    }
+    if vehicle.valid and getattr(vehicle, 'static_projection_matches', False):
+        frenet.update(
+            geometry_id=message.geometry_id,
+            selection_mode='continuity',
+            static_projection_matches=True,
+            xy=[vehicle.pose.x, vehicle.pose.y],
+            yaw=vehicle.pose.theta,
+        )
     return {
         'valid': vehicle.valid,
         'pose': [vehicle.pose.x, vehicle.pose.y, vehicle.pose.theta],
         'speed_mps': vehicle.speed_mps,
-        'control_step': stamp_ns(message.header.stamp) // 100_000_000,
+        'control_step': (stamp_ns(message.header.stamp) // 100_000_000
+                         if control_step is None else int(control_step)),
         'sim_time_s': now / 1e9,
-        'frenet': {'valid': vehicle.valid, 's_wrapped': vehicle.s_m, 'd': vehicle.d_m,
-                   'e_psi': vehicle.e_psi_rad, 'jacobian': vehicle.jacobian},
+        'frenet': frenet,
     }
