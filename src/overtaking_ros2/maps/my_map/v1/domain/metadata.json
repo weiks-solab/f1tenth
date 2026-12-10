@@ -24,7 +24,7 @@
   "numerical_position_reserve_m": 0.0005,
   "reference_curvature_upper_bound_inv_m": 1.3284969956520172,
   "max_cell_displacement_bound_m": 0.002435261884940774,
-  "array_bytes": 4617305,
+  "array_bytes": 4712753,
   "build_wall_time_s": 12.586440648999996,
   "footprint_verified": false,
   "dynamics_verified": false,
@@ -32,5 +32,5 @@
   "planning_allowed": false,
   "safety_scope": "raster-clearance rectangles with analytic displacement bound and numerical reserve",
   "limitation": "reference arc inversion is numerical; projection uniqueness and curvature independently sampled",
-  "npz_sha256": "f828987dfd19331b8f8888d757e6135d59f742a13227334b92f59eedc7bef3a2"
+  "npz_sha256": "42049a10637a8d602304dbe84166ece12ab4ec8ea628fa3363919cd4f250c9d2"
 }

@@ -1,6 +1,7 @@
 uint8 SPEED_UNKNOWN=0
 uint8 SPEED_ODOM=1
 uint8 SPEED_TF_ESTIMATE=2
+uint8 SPEED_FIXED=3
 
 uint8 STEERING_UNKNOWN=0
 uint8 STEERING_MEASURED=1
@@ -21,3 +22,4 @@ builtin_interfaces/Time pose_stamp
 builtin_interfaces/Time speed_stamp
 bool valid
 uint8 speed_source
+bool static_projection_matches

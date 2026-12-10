@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from f1tenth_benchmarks 9b24294.
 """Continuous spline projection; per-query checks are not global acceptance."""
 import json
 import math
@@ -62,6 +64,19 @@ class TrackGeometry:
     def _s_from_u(self, u):
         return float((self.curve.arc(u)-self.curve.start_s) % self.curve.L) if self.curve.closed else self.curve.arc(u)
 
+    def _reference_at_u(self, u, s_wrapped):
+        xy = self.curve.evaluate([float(u)])
+        first = self.curve.evaluate([float(u)], 1)
+        second = self.curve.evaluate([float(u)], 2)
+        norm = float(np.linalg.norm(first[0]))
+        if norm < 1e-9:
+            raise ValueError('degenerate spline derivative')
+        tangent = first[0] / norm
+        psi = float(np.arctan2(tangent[1], tangent[0]))
+        kappa = float((first[0, 0] * second[0, 1] - first[0, 1] * second[0, 0]) / norm**3)
+        return dict(geometry_id=self.geometry_id, frame_id='map', s_wrapped=float(s_wrapped),
+                    xy=xy[0].tolist(), tangent=tangent.tolist(), psi=psi, kappa=kappa)
+
     def reference(self, s):
         if not np.isscalar(s) or not np.isfinite(s):
             raise ValueError('nonfinite_input')
@@ -69,8 +84,7 @@ class TrackGeometry:
         return dict(geometry_id=self.geometry_id, frame_id='map', s_wrapped=float(s % self.curve.L) if self.curve.closed else float(s),
                     xy=xy[0].tolist(), tangent=tangent[0].tolist(), psi=float(psi[0]), kappa=float(kappa[0]))
 
-    def boundaries(self, s):
-        reference = self.reference(s)
+    def _boundaries_from_reference(self, reference):
         t = np.array(reference['tangent']); n = np.array([-t[1], t[0]])
         left, dl, lk, lr = ray_boundary(self.raster, reference['xy'], n, self.corridor)
         right, dr, rk, rr = ray_boundary(self.raster, reference['xy'], -n, self.corridor)
@@ -79,6 +93,9 @@ class TrackGeometry:
                     d_right=None if dr is None else -dr, left_kind=lk, right_kind=rk,
                     valid=lr is None and rr is None, reason=lr or rr,
                     method='exact_grid_ray', interpolation_verified=False)
+
+    def boundaries(self, s):
+        return self._boundaries_from_reference(self.reference(s))
 
     def _candidates(self, xy):
         # Prune only spans whose exact coordinate box exceeds a true upper bound
@@ -113,7 +130,7 @@ class TrackGeometry:
                 s = self._s_from_u(u)
                 if any(self.distance_s(s, c['s']) < 1e-5 for c in candidates):
                     continue
-                candidates.append(dict(s=s, xy=point, distance=float(np.linalg.norm(point-xy))))
+                candidates.append(dict(s=s, u=float(u), xy=point, distance=float(np.linalg.norm(point-xy))))
         return sorted(candidates, key=lambda c: c['distance'])
 
     def _base(self):
@@ -129,7 +146,9 @@ class TrackGeometry:
         tangent = np.asarray(ref['tangent'])
         normal = np.array([-tangent[1], tangent[0]])
         d = float(np.dot(point-np.asarray(candidate['xy']), normal))
-        boundary = self.boundaries(candidate['s'])
+        boundary = (self._boundaries_from_reference(ref)
+                    if 'boundaries' not in self.__dict__
+                    else self.boundaries(candidate['s']))
         jacobian = 1-ref['kappa']*d
         residual = float(np.linalg.norm(np.asarray(ref['xy'])+d*normal-point))
         reason = None

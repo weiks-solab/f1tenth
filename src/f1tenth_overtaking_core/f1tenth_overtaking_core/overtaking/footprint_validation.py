@@ -10,6 +10,7 @@ import math
 import numpy as np
 from scipy.interpolate import BSpline
 
+from .reference_lookup import get_reference_lookup
 from ..collision.discs import ThreeDiscBody, OccupancyMap
 
 
@@ -28,7 +29,8 @@ def check_candidate_footprints(geometry, result, source_pose, config, *, lookup=
                     reference_point='geometric_body_centre', unknown_is_obstacle=True,
                     scope='sampled_analytic_curve_poses', continuous_verified=False)
     occupancy = lookup.occupancy if lookup is not None else OccupancyMap.from_raster(geometry.raster)
-    exact_sample = geometry.curve.sample
+    reference = get_reference_lookup(geometry)
+    sample = reference.sample if reference is not None else geometry.curve.sample
     radius = body.radius+config.footprint_clearance_m
     source_safe = not occupancy.intersects(body.centres(source_pose), radius)
     length = config.lookahead_m
@@ -36,6 +38,7 @@ def check_candidate_footprints(geometry, result, source_pose, config, *, lookup=
     if count > 100001:
         raise ValueError('footprint sampling exceeds 100001 poses')
     distance = np.linspace(0., length, count)
+    offsets = np.array([-body.length/3, 0., body.length/3])
     reference_samples = {}
     exact_checks = 0
     for path in result['paths']:
@@ -58,29 +61,25 @@ def check_candidate_footprints(geometry, result, source_pose, config, *, lookup=
                                result.get('start', {}).get('s', float('nan')))))
                 sites = origin + distance
                 if origin not in reference_samples:
-                    sample = lookup.reference.sample if lookup is not None else exact_sample
                     reference_samples[origin] = sample(sites)
                 lateral, slope = spline(distance), spline(distance, nu=1)
                 poses, jacobian = candidate_poses(reference_samples[origin], lateral, slope)
                 use_lookup = lookup is not None and np.isfinite(poses).all() and np.all(jacobian > 1e-3)
-                if lookup is not None and not use_lookup:
-                    poses, jacobian = candidate_poses(exact_sample(sites), lateral, slope)
                 if not np.isfinite(poses).all() or np.any(jacobian <= 0):
                     raise ValueError('invalid curve pose')
-                indices = range(len(poses))
+                heading = np.column_stack((np.cos(poses[:, 2]), np.sin(poses[:, 2])))
+                all_centres = poses[:, None, :2] + offsets[None, :, None] * heading[:, None, :]
                 if use_lookup:
-                    indices = lookup.possible_hits(body, poses)
-                    if len(indices):
-                        poses[indices], _ = candidate_poses(
-                            exact_sample(sites[indices]), lateral[indices], slope[indices])
-                for index in indices:
-                    index = int(index)
-                    pose = poses[index]
-                    exact_checks += 1
-                    if occupancy.intersects(body.centres(pose), radius):
-                        check.update(sample_count=index+1, reason='three_disc_clearance', first_invalid_sample=dict(
-                            index=index, distance_s_m=float(distance[index]), pose=pose.tolist()))
-                        break
+                    indices = lookup.possible_hit_indices(all_centres)
+                    hit = occupancy.first_intersecting_pose(all_centres[indices], radius) if len(indices) else -1
+                    exact_checks += hit + 1 if hit >= 0 else len(indices)
+                else:
+                    hit = occupancy.first_intersecting_pose(all_centres, radius)
+                    exact_checks += hit + 1 if hit >= 0 else len(poses)
+                if hit >= 0:
+                    index = int(indices[hit]) if use_lookup else int(hit)
+                    check.update(sample_count=index+1, reason='three_disc_clearance', first_invalid_sample=dict(
+                        index=index, distance_s_m=float(distance[index]), pose=poses[index].tolist()))
                 else:
                     check.update(valid=True, sample_count=len(poses))
             except (KeyError, TypeError, ValueError, IndexError) as exc:

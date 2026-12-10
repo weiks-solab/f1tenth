@@ -68,13 +68,16 @@ class FootprintLookup:
         self.reference.u_nodes = inverse
         self.safe_centres = safe_centres
 
+    def possible_hit_indices(self, centres):
+        grid = np.floor((centres - self.occupancy.origin[:2]) @ self.occupancy.rotation / STEP_M)
+        inside = np.all((grid >= 0) & (grid < self.safe_centres.shape[::-1]), axis=(1, 2))
+        cells = grid[inside].astype(int)
+        safe = np.zeros(len(centres), dtype=bool)
+        safe[inside] = np.all(self.safe_centres[cells[:, :, 1], cells[:, :, 0]], axis=1)
+        return np.flatnonzero(~safe)
+
     def possible_hits(self, body, poses):
         offsets = np.array([-body.length / 3, 0.0, body.length / 3])
         direction = np.column_stack((np.cos(poses[:, 2]), np.sin(poses[:, 2])))
         centres = poses[:, None, :2] + direction[:, None, :] * offsets[None, :, None]
-        grid = np.floor((centres - self.occupancy.origin[:2]) @ self.occupancy.rotation / STEP_M)
-        inside = np.all((grid >= 0) & (grid < self.safe_centres.shape[::-1]), axis=(1, 2))
-        cells = grid[inside].astype(int)
-        safe = np.zeros(len(poses), dtype=bool)
-        safe[inside] = np.all(self.safe_centres[cells[:, :, 1], cells[:, :, 0]], axis=1)
-        return np.flatnonzero(~safe)
+        return self.possible_hit_indices(centres)

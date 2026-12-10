@@ -136,6 +136,8 @@ def make_plan(geometry, state, config, plan_id, trigger='periodic', generator=No
                 endpoint_tolerance_m=config.endpoint_tolerance_m,
                 max_refinements=config.max_refinements, max_iterations=config.max_iterations,
                 query_mode=config.query_mode,
+                **({'source_frenet': state.get('frenet')}
+                   if getattr(generator, '_supports_source_frenet', False) else {}),
                 **({'validation_step_m': config.validation_step_m}
                    if config.validation_step_m is not None else {}),
                 **({'generation_mode': config.generation_mode} if config.generation_mode != 'optimized' else {}))
@@ -162,7 +164,7 @@ def make_plan(geometry, state, config, plan_id, trigger='periodic', generator=No
                 if path_type == REFERENCE_PATH:
                     if path['sampled_valid']:
                         check = check_reference_path(geometry, path, state['pose'], config.lookahead_m,
-                            config.max_lateral_error_m, config.max_heading_error_rad)
+                            config.max_lateral_error_m, config.max_heading_error_rad, source_frenet=state.get("frenet"))
                         path['reference_contract_check'] = check
                         if not check['valid']:
                             path.update(sampled_valid=False, status='rejected', reason=check['reason'])

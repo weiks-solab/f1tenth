@@ -1,7 +1,13 @@
 """Select a five-path plan from time-aligned live measurements."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
+import gc
 import math
+from uuid import uuid4
+from f1tenth_overtaking_core.overtaking.native_option_summary_v1 import NativeOptionSummaryV1
+from f1tenth_overtaking_core.overtaking.fast_cost_selector_v1 import WeightedFastCostPolicyV1
+from f1tenth_overtaking_core.overtaking.fast_cost_v1 import FastDomainContext
+from f1tenth_overtaking_core.runtime import reclaim_startup_gc_garbage
 from pathlib import Path
 from time import monotonic
 
@@ -41,9 +47,10 @@ MAX_SOURCE_AGE = 0.15
 MAX_PLAN_AGE = 0.25
 
 
-def vehicles(state):
+def vehicles(state, *, control_step=None):
     stamp = stamp_ns(state.header.stamp)
-    ego, lead = [planning_state(v, state, stamp) for v in (state.ego, state.opponent)]
+    ego, lead = [planning_state(v, state, stamp, control_step=control_step)
+                 for v in (state.ego, state.opponent)]
     lead['delta_s_unwrapped_m'] = state.delta_s_unwrapped_m
     return ego, lead
 
@@ -82,7 +89,8 @@ def feedback_ok(state, model, body_frame):
                 s.measured_angle_rad, s.held_command_rad, *s.delay_buffer_rad)))
 
 
-def select(selector, state, candidates, controller, body, occupancy, model):
+def select(selector, state, candidates, controller, body, occupancy, model,
+           *, policy_code=None, control_step=None, integration_substeps=1):
     steer = state.steering
     v = state.ego
     # Use the velocity magnitude expected by the single-track model.
@@ -91,14 +99,28 @@ def select(selector, state, candidates, controller, body, occupancy, model):
         timestep=model['timestep'], steer_ticks=5, pair_clearance=.05, wall_clearance=.05,
         physics_tick=steer.phase_ticks,
         state=[v.pose.x, v.pose.y, steer.measured_angle_rad, velocity, v.pose.theta,
-               state.yaw_rate_radps, state.slip_angle_rad], steer_buffer=steer.delay_buffer_rad)
+               state.yaw_rate_radps, state.slip_angle_rad], steer_buffer=steer.delay_buffer_rad,
+        integration_substeps=integration_substeps)
     selector.rollout = predictor
     selector.held_steering = steer.held_command_rad
-    paths = [dict(candidate_id=p.candidate_id, target_d_m=p.target_d_m,
+    ego, lead = vehicles(state, control_step=control_step)
+    predictor.option_summary = selector.option_summary
+    center_reference = (selector.plan_policy(lead, ego) != "centerline_return"
+                        if policy_code is None else policy_code != PlanningPolicy.CENTERLINE_RETURN)
+    paths = [dict(path_type=("reference_centerline" if p.candidate_id == 3 and center_reference
+                             else "state_matched_trajectory"), candidate_id=p.candidate_id, target_d_m=p.target_d_m,
                   sampled_valid=p.sampled_valid, footprint_sampled_valid=p.footprint_sampled_valid,
-                  reason=p.rejection_reason, xy=np.array([(q.x, q.y) for q in p.points]))
+                  reason=p.rejection_reason,
+                  xy=(np.array([(q.x, q.y) for q in p.points], dtype=np.float64)
+                      if p.points else np.empty((0, 2), dtype=np.float64)))
              for p in candidates.paths]
-    result = selector(dict(paths=paths), *vehicles(state))
+    plan = dict(paths=paths, plan_id=candidates.plan_id, geometry_id=candidates.geometry_id,
+                source_control_step=ego['control_step'], source_sim_time_s=ego['sim_time_s'],
+                source_pose=ego['pose'], generator_settings=dict(lookahead_m=controller.config.lookahead_m))
+    selector.option_summary.begin_source(ego, lead)
+    selector.option_summary.attach_plan(plan)
+    result = selector(plan, ego, lead)
+    selector.option_summary.finish_source()
     target = TargetPath(header=state.header, state_id=state.state_id, plan_id=candidates.plan_id,
                         geometry_id=state.geometry_id, reason=result['selection_reason'],
                         valid_until=(Time.from_msg(state.header.stamp) + Duration(seconds=MAX_PLAN_AGE)).to_msg())
@@ -107,8 +129,8 @@ def select(selector, state, candidates, controller, body, occupancy, model):
         target.mode = getattr(TargetPath, result['selection_reason'].upper())
         target.target_speed_mps = result['target_speed_mps']
         target.candidate_id = path['candidate_id']
-        target.points = [Point(x=float(x), y=float(y)) for x, y in path['xy']]
-    return selector, target, monotonic()
+        target.points = [Point(x=x, y=y) for x, y in path['xy'].tolist()]
+    return selector, target, result.get('cost_selection'), monotonic()
 
 
 class OvertakingDecision(Node):
@@ -116,13 +138,23 @@ class OvertakingDecision(Node):
         super().__init__('overtaking_decision')
         for key in ('maps_root', 'manifest_sha256', 'model_file', 'ego_body_frame'):
             self.declare_parameter(key, '')
+        self.cost_policy = WeightedFastCostPolicyV1(
+            self.declare_parameter('cost_weights', [0.1, 0.05, 0.85]).value,
+            self.declare_parameter('cost_scales_m', [3.0, 0.2, 1.0]).value,
+            self.declare_parameter('cost_clearance_ref_m', 0.2).value,
+            switch_margin=float(self.declare_parameter('cost_switch_margin', 0.0).value))
+        self.integration_substeps = int(self.declare_parameter('integration_substeps', 1).value)
+        if self.integration_substeps < 1:
+            raise ValueError('integration_substeps must be a positive integer')
         self.frame = self.get_parameter('ego_body_frame').value
         self.model = yaml.safe_load(Path(self.get_parameter('model_file').value).read_text())
         if self.model['timestep'] != .01:
             raise ValueError('feedback phase and delay samples require a 10 ms model timestep')
-        self.geometry = self.latest = self.pending = self.job = None
+        self.geometry = self.latest = self.pending = self.job = self.selector = None
         self.last_used = -1
+        self.decision_step = 0
         self.previous_plan_id = ''
+        self._gc_frozen = False
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.target_pub = self.create_publisher(TargetPath, 'target_path', 1)
         self.policy_pub = self.create_publisher(PlanningPolicy, 'planning_policy', 1)
@@ -132,19 +164,41 @@ class OvertakingDecision(Node):
         self.create_timer(PERIOD, self.tick)
 
     def receive_map(self, msg):
-        self.geometry = self.pending = self.latest = None
+        if self._gc_frozen and hasattr(gc, 'unfreeze'):
+            gc.unfreeze()
+            self._gc_frozen = False
+        self.geometry = self.pending = self.latest = self.selector = None
         self.last_used = -1
+        self.decision_step = 0
         self.previous_plan_id = ''
         try:
-            geo, _, config, _ = load_assets(self, msg)
+            geo, domain, config, _ = load_assets(self, msg)
         except (OSError, ValueError, KeyError) as exc:
             self.get_logger().error(f'Cannot load map: {exc}')
             return
         self.controller = Pursuit(config, self.model)
         self.body = ThreeDiscBody(config.footprint_length_m, config.footprint_width_m)
         self.occupancy = OccupancyMap.from_raster(geo.raster)
+        observer = NativeOptionSummaryV1(uuid4().hex)
+        context = dict(map_id=msg.map_id, geometry_id=msg.geometry_id,
+                       geometry_revision=msg.manifest_sha256, frame_id=msg.header.frame_id)
+        observer.bind_context(**context)
         self.selector = OvertakingSelector(geo, self.controller, config.speed_mps, rollout=None,
-            body=self.body, timestep=self.model['timestep'], pair_clearance=.05, wall_clearance=.05)
+            option_summary=observer, cost_policy=self.cost_policy,
+            cost_domain=FastDomainContext.from_domain(domain, geometry_id=geo.geometry_id,
+                                                     geometry_revision=msg.manifest_sha256),
+            cost_source_context=dict(context, run_id=observer.run_id), body=self.body,
+            timestep=self.model['timestep'], pair_clearance=.05, wall_clearance=.05)
+        # Compile on private scratch state before starting a live decision deadline.
+        ref = geo.reference(0.)
+        pp = self.controller.pursuit({'xy': np.asarray(ref['xy']) +
+            np.linspace(0., config.lookahead_m, 16)[:, None] * np.asarray(ref['tangent'])})
+        predictor = SingleTrackRollout(self.controller, self.body, self.occupancy, params=self.model,
+            timestep=self.model['timestep'], steer_ticks=5, pair_clearance=.05, wall_clearance=.05,
+            physics_tick=0, state=[*ref['xy'], 0., .6, ref['psi'], 0., 0.], steer_buffer=[0., 0.],
+            integration_substeps=self.integration_substeps)
+        predictor(pp, config.speed_mps, np.zeros((2, 3, 2)), 0., np.array([0., .05]), held_steering=0.)
+        self._gc_frozen = reclaim_startup_gc_garbage(freeze_survivors=True)['frozen']
         self.geometry, self.domain_id = geo, msg.domain_id
 
     def receive_state(self, msg):
@@ -157,32 +211,40 @@ class OvertakingDecision(Node):
     def receive_paths(self, msg):
         if self.pending is None or self.job is not None:
             return
-        state, policy, deadline = self.pending
+        state, policy, deadline, step = self.pending
         if (monotonic() >= deadline or msg.header != state.header or msg.geometry_id != state.geometry_id
                 or msg.domain_id != self.domain_id or msg.plan_id != state.state_id
                 or msg.state_id != state.state_id or msg.valid_until != policy.valid_until
                 or [p.candidate_id for p in msg.paths] != list(range(1, 6))
                 or not feedback_ok(state, self.model, self.frame)):
             return
-        self.job = self.pool.submit(select, copy(self.selector), state, msg, self.controller,
-                                    self.body, self.occupancy, self.model)
+        self.job = self.pool.submit(
+            select, copy(self.selector), state, msg, self.controller,
+            self.body, self.occupancy, self.model,
+            policy_code=policy.policy, control_step=step,
+            integration_substeps=self.integration_substeps)
 
     def tick(self):
         now = self.get_clock().now()
+        self.decision_step += 1
         reason = state_issue(self.latest, self.geometry, now.nanoseconds)
         feedback = not reason and feedback_ok(self.latest, self.model, self.frame)
         target = None
         if self.job is not None and self.job.done():
             try:
-                selector, result, finished = self.job.result()
+                selector, result, cost_selection, finished = self.job.result()
                 if (self.pending and self.pending[0].state_id == result.state_id and feedback
                         and finished <= self.pending[2] and now.nanoseconds < stamp_ns(result.valid_until)):
                     self.selector, target = selector, result
+                    self.selector.record_cost_execution(
+                        cost_selection if target.mode != TargetPath.STOP else None)
                     self.previous_plan_id = target.plan_id
             except (ValueError, ArithmeticError) as exc:
                 self.get_logger().error(f'Rollout rejected: {exc}', throttle_duration_sec=1.)
             self.job = None
         if target is None:
+            if self.selector is not None:
+                self.selector.record_cost_execution(None)
             target = TargetPath(mode=TargetPath.STOP, reason=reason or (
                 'missing_or_invalid_rollout_feedback' if not feedback else 'no_timely_plan'))
             target.header.frame_id = 'map'
@@ -200,12 +262,12 @@ class OvertakingDecision(Node):
         if stamp <= self.last_used:
             return
         self.last_used = stamp
-        ego, lead = vehicles(state)
+        ego, lead = vehicles(state, control_step=self.decision_step)
         policy = PlanningPolicy(header=state.header, state_id=state.state_id, geometry_id=state.geometry_id,
             previous_plan_id=self.previous_plan_id, valid_until=(now + Duration(seconds=PERIOD)).to_msg(),
             policy=(PlanningPolicy.CENTERLINE_RETURN if self.selector.plan_policy(lead, ego) == 'centerline_return'
                     else PlanningPolicy.REFERENCE_CENTERLINE))
-        self.pending = state, policy, monotonic() + PERIOD
+        self.pending = state, policy, monotonic() + PERIOD, self.decision_step
         self.policy_pub.publish(policy)
 
 

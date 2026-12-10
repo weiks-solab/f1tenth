@@ -23,7 +23,8 @@ def main():
     args = parser.parse_args()
     manifest = json.loads((args.bundle / 'bundle.json').read_text())
     geometry = load_geometry(args.bundle / 'geometry', args.bundle / manifest['map_yaml'], inspect=True)
-    config = SessionConfig(**json.loads((args.bundle / manifest['planning_report']).read_text())['config'])
+    settings = json.loads((args.bundle / manifest['planning_report']).read_text())
+    config = SessionConfig(**settings.get('config', settings))
     lookup = FootprintLookup(geometry, config, args.bundle / manifest['footprint_lookup'])
     try:
         FootprintLookup(geometry, replace(config, footprint_width_m=config.footprint_width_m + 0.01),

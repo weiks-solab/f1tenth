@@ -1,12 +1,17 @@
 """Generate five candidates for a matched vehicle state and policy."""
 
 from dataclasses import replace
+import gc
 import math
 from pathlib import Path
 
+import numpy as np
 import yaml
+from f1tenth_overtaking_core.collision.discs import ThreeDiscBody
 from f1tenth_overtaking_core.overtaking.mm_bspline_repair import BudgetedDomainGenerator
+from f1tenth_overtaking_core.overtaking.reference_lookup import get_reference_lookup
 from f1tenth_overtaking_core.overtaking.session import make_plan
+from f1tenth_overtaking_core.runtime import reclaim_startup_gc_garbage
 from f1tenth_overtaking_core.sampling import sample_candidate_xy
 from geometry_msgs.msg import Point
 from overtaking_msgs.msg import CandidatePath, CandidatePaths, MapAssets, PlanningPolicy, RelativeState
@@ -30,12 +35,16 @@ class PathGeneration(Node):
         self.states = {}
         self.policy = None
         self.completed_stamp = -1
+        self._gc_frozen = False
         self.publisher = self.create_publisher(CandidatePaths, 'candidate_paths', 1)
         self.create_subscription(MapAssets, 'map_assets', self.receive_map, map_qos())
         self.create_subscription(RelativeState, 'relative_state', self.receive_state, 1)
         self.create_subscription(PlanningPolicy, 'planning_policy', self.receive_policy, 1)
 
     def receive_map(self, message):
+        if self._gc_frozen and hasattr(gc, 'unfreeze'):
+            gc.unfreeze()
+            self._gc_frozen = False
         self.assets = None
         self.states.clear()
         self.policy = None
@@ -46,11 +55,38 @@ class PathGeneration(Node):
             self.get_logger().error(f'Cannot load map: {exc}')
             return
         geo, domain, config, lookup = self.assets
-        self.assets = geo, domain, replace(config, max_curvature_inv_m=min(
-            config.max_curvature_inv_m, self.curvature_limit)), lookup
+        config = replace(config, max_curvature_inv_m=min(
+            config.max_curvature_inv_m, self.curvature_limit))
+        self.assets = geo, domain, config, lookup
         self.domain_id = message.domain_id
         self.generator = BudgetedDomainGenerator(
-            self.assets[1], budget_s=0.04, repair_candidates=(1, 2, 4, 5), lateral_inset_m=0.12)
+            domain, budget_s=0.04, repair_candidates=(1, 2, 4, 5), lateral_inset_m=0.12)
+        # Pre-compile raycast, three-disc occupancy, and spline sampling kernels
+        # on private scratch state before entering live planning deadlines.
+        ref = get_reference_lookup(geo, domain=domain).reference(0.)
+        projected = geo.to_frenet(ref['xy'], yaw=ref['psi'])
+        warm_state = {
+            'valid': True,
+            'pose': [*ref['xy'], ref['psi']],
+            'speed_mps': config.speed_mps,
+            'control_step': 0,
+            'sim_time_s': 0.0,
+            'frenet': projected,
+        }
+        warm_plan = make_plan(
+            geo, warm_state, config, 'warmup', generator=self.generator, footprint_lookup=lookup)
+        if lookup is not None:
+            body = ThreeDiscBody(config.footprint_length_m, config.footprint_width_m)
+            centres = np.asarray(body.centres(warm_state['pose']), dtype=np.float64)[None, :, :]
+            lookup.occupancy.first_intersecting_pose(centres, body.radius + config.footprint_clearance_m)
+        warm_cache = {}
+        for path in warm_plan['paths']:
+            if path['sampled_valid'] and path.get('footprint_sampled_valid'):
+                sample_candidate_xy(geo, path, config.lookahead_m, reference_cache=warm_cache)
+                break
+        self.generator.previous.clear()
+        self.generator.requests = 0
+        self._gc_frozen = reclaim_startup_gc_garbage(freeze_survivors=True)['frozen']
 
     def receive_state(self, message):
         if stamp_ns(message.header.stamp) <= self.completed_stamp:
@@ -97,6 +133,7 @@ class PathGeneration(Node):
         message.valid_until = policy.valid_until
         if plan.get('result', {}).get('start') is not None:
             message.s_origin_m = plan['result']['start']['s']
+        reference_cache = {}
         paths = []
         for path in plan['paths']:
             candidate = CandidatePath(
@@ -108,8 +145,9 @@ class PathGeneration(Node):
             if candidate.sampled_valid and candidate.footprint_sampled_valid:
                 try:
                     candidate.points = [
-                        Point(x=float(x), y=float(y))
-                        for x, y in sample_candidate_xy(geometry, path, config.lookahead_m)]
+                        Point(x=x, y=y)
+                        for x, y in sample_candidate_xy(geometry, path, config.lookahead_m,
+                                                        reference_cache=reference_cache).tolist()]
                 except ValueError as exc:
                     candidate.rejection_reason = str(exc)
                     candidate.sampled_valid = candidate.footprint_sampled_valid = False

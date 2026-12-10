@@ -91,6 +91,8 @@ class PurePursuit(Node):
         )
 
     def setup_target_path(self):
+        import numpy as np
+        from f1tenth_overtaking_core.runtime import reclaim_startup_gc_garbage
         from f1tenth_overtaking_core.tracking import OpenCandidatePP
         from overtaking_msgs.msg import TargetPath
 
@@ -107,6 +109,13 @@ class PurePursuit(Node):
         if not self.geometry_id:
             raise ValueError('target_path mode requires a pinned geometry_id')
         self.open_pursuit = OpenCandidatePP
+        # Pre-compile Numba tracking kernels and freeze static startup heap before control starts.
+        warm_step = max(self.lookahead, 0.5)
+        warm_pp = OpenCandidatePP(
+            np.array([[0.0, 0.0], [warm_step, 0.0], [2.0 * warm_step, 0.0]], dtype=np.float64),
+            self.speed, self.lookahead, self.wheelbase, self.max_steering)
+        warm_pp.plan(np.array([0.0, 0.0, 0.0], dtype=np.float64))
+        reclaim_startup_gc_garbage(freeze_survivors=True)
         self.target = None
         self.target_stamp_ns = -1
         self.last_clock_ns = -1

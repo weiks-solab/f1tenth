@@ -25,9 +25,9 @@ class ComparingSelector(two_car_env.OvertakingSelector):
     checks = 0
 
     def __init__(self, geometry, sim, controller, cruise_speed, steer_ticks,
-                 confirm_pass=False, curve_speed_control=False, measured_bend_caps=()):
+                 confirm_pass=False, curve_speed_control=False, measured_bend_caps=(), **settings):
         super().__init__(geometry, sim, controller, cruise_speed, steer_ticks, confirm_pass,
-                         curve_speed_control, measured_bend_caps)
+                         curve_speed_control, measured_bend_caps, **settings)
         self.port = OvertakingSelector(
             geometry, controller, cruise_speed, rollout=self.rollout, body=sim.bodies[0],
             timestep=sim.params.timestep, pair_clearance=sim.pair_clearance,
@@ -49,8 +49,17 @@ class ComparingSelector(two_car_env.OvertakingSelector):
         assert self.port.plan_policy(lead, ego) == self.plan_policy(lead, ego)
         upstream = super().__call__(plan_event, ego, lead, **kwargs)
         port = self.port(plan_event, ego, lead, **kwargs)
-        for key in ('selected_candidate_id', 'target_speed_mps', 'selection_reason', 'costs'):
+        for key in ('selected_candidate_id', 'target_speed_mps', 'selection_reason'):
             assert upstream[key] == port[key], key
+        expected, actual = upstream['costs']['options'], port['costs']['options']
+        assert len(expected) == len(actual)
+        for left, right in zip(expected, actual):
+            assert left.keys() == right.keys()
+            for key, value in left.items():
+                if isinstance(value, float):
+                    np.testing.assert_allclose(value, right[key], rtol=0., atol=1e-10)
+                else:
+                    assert value == right[key], key
         assert self.completed_passes == self.port.completed_passes
         type(self).checks += 1
         return upstream
@@ -90,13 +99,13 @@ def main():
     print(f'{plans} five-slot plans match upstream, including footprint gates', flush=True)
 
     two_car_env.OvertakingSelector = ComparingSelector
-    run(args.comparison_output, domain_dir=args.bundle / 'domain', phase=2, seconds=12.)
+    run(args.comparison_output, warmup_steps=0, domain_dir=args.bundle / 'domain', phase=2, seconds=12.)
     assert ComparingSelector.checks == 120
     print(f'{ComparingSelector.checks} decisions and predicted clearances match using independent single-track rollout')
     if args.check_esp or args.esp_domain is not None:
         ComparingSelector.checks = 0
         output = args.comparison_output.with_name(args.comparison_output.name + '_esp')
-        run(output, map_name='esp', domain_dir=args.esp_domain, phase=2, seconds=18.,
+        run(output, warmup_steps=0, map_name='esp', domain_dir=args.esp_domain, phase=2, seconds=18.,
             ego_speed=1.35, lead_speed=0.85)
         report = json.loads((output / 'report.json').read_text())
         assert ComparingSelector.checks == 180

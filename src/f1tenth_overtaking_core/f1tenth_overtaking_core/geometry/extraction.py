@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from f1tenth_benchmarks 9b24294.
 """Offline annular-corridor candidates; independent of old benchmark loaders."""
 from dataclasses import dataclass
 import math
@@ -7,6 +9,144 @@ from scipy import ndimage, interpolate, optimize, integrate
 from scipy.spatial import cKDTree
 
 from .map_raster import FREE
+from ..runtime import numba_cache_enabled
+
+try:
+    from numba import njit as _njit
+except ImportError:  # pragma: no cover - pure Python fallback
+    _njit = None
+
+
+_DUMMY_CORRIDOR = np.zeros((1, 1), dtype=np.bool_)
+_NUMBA_CACHE = numba_cache_enabled()
+
+if _njit is not None:
+    @_njit(cache=_NUMBA_CACHE)
+    def _ray_boundary_kernel(px, py, wx, wy, ox, oy, r00, r01, r10, r11,
+                             res, width, height, occupancy, use_corridor, corridor):
+        # Status codes: 0=occupied, 1=unknown, 2=center_not_free,
+        #               3=outside_map, 4=wrong_corridor, 5=no_boundary
+        if not (math.isfinite(px) and math.isfinite(py)):
+            return 2, 0.0
+        lx = px - ox
+        ly = py - oy
+        q0 = (lx * r00 + ly * r10) / res
+        q1 = (lx * r01 + ly * r11) / res
+        if not (0.0 <= q0 < width and 0.0 <= q1 < height):
+            return 2, 0.0
+        cx = int(math.floor(q0))
+        cy = int(math.floor(q1))
+        if occupancy[height - 1 - cy, cx] != 0:
+            return 2, 0.0
+        dx = (wx * r00 + wy * r10) / res
+        dy = (wx * r01 + wy * r11) / res
+        sx = 1 if dx > 0.0 else (-1 if dx < 0.0 else 0)
+        sy = 1 if dy > 0.0 else (-1 if dy < 0.0 else 0)
+        if dx != 0.0:
+            delta_x = 1.0 / abs(dx)
+            face_x = cx + (1 if sx > 0 else 0)
+            tx = (face_x - q0) / dx
+        else:
+            delta_x = math.inf
+            tx = math.inf
+        if dy != 0.0:
+            delta_y = 1.0 / abs(dy)
+            face_y = cy + (1 if sy > 0 else 0)
+            ty = (face_y - q1) / dy
+        else:
+            delta_y = math.inf
+            ty = math.inf
+        max_steps = width + height + 4
+        for _ in range(max_steps):
+            distance = tx if tx <= ty else ty
+            hit_x = abs(tx - distance) <= 1e-10
+            hit_y = abs(ty - distance) <= 1e-10
+            if hit_x and hit_y:
+                # Test (cx+sx, cy), (cx, cy+sy), (cx+sx, cy+sy) in exact Python order.
+                for k in range(3):
+                    if k == 0:
+                        nc, nr = cx + sx, cy
+                    elif k == 1:
+                        nc, nr = cx, cy + sy
+                    else:
+                        nc, nr = cx + sx, cy + sy
+                    if nc < 0 or nc >= width or nr < 0 or nr >= height:
+                        return 3, distance
+                    v = height - 1 - nr
+                    val = occupancy[v, nc]
+                    if val != 0:
+                        return (0 if val == 1 else 1), distance
+                    if use_corridor and not corridor[v, nc]:
+                        return 4, distance
+                cx += sx
+                cy += sy
+                tx += delta_x
+                ty += delta_y
+            elif hit_x:
+                nc = cx + sx
+                nr = cy
+                if nc < 0 or nc >= width or nr < 0 or nr >= height:
+                    return 3, distance
+                v = height - 1 - nr
+                val = occupancy[v, nc]
+                if val != 0:
+                    return (0 if val == 1 else 1), distance
+                if use_corridor and not corridor[v, nc]:
+                    return 4, distance
+                cx = nc
+                tx += delta_x
+            elif hit_y:
+                nc = cx
+                nr = cy + sy
+                if nc < 0 or nc >= width or nr < 0 or nr >= height:
+                    return 3, distance
+                v = height - 1 - nr
+                val = occupancy[v, nc]
+                if val != 0:
+                    return (0 if val == 1 else 1), distance
+                if use_corridor and not corridor[v, nc]:
+                    return 4, distance
+                cy = nr
+                ty += delta_y
+            else:
+                break
+        return 5, 0.0
+
+    @_njit(cache=_NUMBA_CACHE)
+    def _ray_boundary_batch_kernel(points, directions, ox, oy, r00, r01, r10, r11,
+                                   res, width, height, occupancy, use_corridor, corridor):
+        n = points.shape[0]
+        codes = np.empty(n, dtype=np.int8)
+        dists = np.empty(n, dtype=np.float64)
+        for i in range(n):
+            wx = directions[i, 0]
+            wy = directions[i, 1]
+            norm = math.hypot(wx, wy)
+            if not (math.isfinite(wx) and math.isfinite(wy)) or norm == 0.0:
+                codes[i] = -1
+                dists[i] = 0.0
+                continue
+            wx /= norm
+            wy /= norm
+            code, dist = _ray_boundary_kernel(
+                points[i, 0], points[i, 1], wx, wy,
+                ox, oy, r00, r01, r10, r11,
+                res, width, height, occupancy, use_corridor, corridor,
+            )
+            codes[i] = code
+            dists[i] = dist
+        return codes, dists
+else:
+    _ray_boundary_kernel = None
+    _ray_boundary_batch_kernel = None
+
+
+_RAY_ERROR_REASONS = {
+    2: 'center_not_free',
+    3: 'outside_map',
+    4: 'wrong_corridor',
+    5: 'no_boundary',
+}
 
 
 @dataclass(frozen=True)
@@ -166,8 +306,8 @@ class ReferenceCurve:
                                      inverse_root_xtol=1e-13))
 
 
-def ray_boundary(raster, point, direction, corridor=None):
-    """First exact free/nonfree grid face using grid traversal, no step bias."""
+def _ray_boundary_python(raster, point, direction, corridor=None):
+    """Pure-Python reference implementation of exact grid-face ray traversal."""
     q = raster.map_to_local(point) / raster.resolution
     world_direction = np.asarray(direction, float)
     if world_direction.shape != (2,) or not np.isfinite(world_direction).all() or np.linalg.norm(world_direction) == 0:
@@ -207,6 +347,69 @@ def ray_boundary(raster, point, direction, corridor=None):
         cell = following
         t[axes] += delta[axes]
     return None, None, 'missing', 'no_boundary'
+
+
+def ray_boundary(raster, point, direction, corridor=None):
+    """First exact free/nonfree grid face using grid traversal, no step bias."""
+    if _ray_boundary_kernel is not None and 'classify' not in getattr(raster, '__dict__', {}):
+        world_direction = np.asarray(direction, float)
+        if world_direction.shape != (2,) or not np.isfinite(world_direction).all():
+            raise ValueError('invalid ray direction')
+        norm = math.hypot(float(world_direction[0]), float(world_direction[1]))
+        if norm == 0.0:
+            raise ValueError('invalid ray direction')
+        wx = float(world_direction[0]) / norm
+        wy = float(world_direction[1]) / norm
+        pt = np.asarray(point, float)
+        if pt.shape != (2,):
+            return None, None, 'missing', 'center_not_free'
+        occ = np.ascontiguousarray(raster.occupancy, dtype=np.int8)
+        use_corr = corridor is not None
+        corr = np.ascontiguousarray(corridor, dtype=np.bool_) if use_corr else _DUMMY_CORRIDOR
+        rot = raster.rotation
+        code, distance = _ray_boundary_kernel(
+            float(pt[0]), float(pt[1]), wx, wy,
+            float(raster.origin[0]), float(raster.origin[1]),
+            float(rot[0, 0]), float(rot[0, 1]), float(rot[1, 0]), float(rot[1, 1]),
+            float(raster.resolution), int(raster.width), int(raster.height),
+            occ, use_corr, corr,
+        )
+        if code == 0 or code == 1:
+            kind = 'occupied' if code == 0 else 'unknown'
+            return np.array([float(pt[0]) + distance * wx, float(pt[1]) + distance * wy]), float(distance), kind, None
+        return None, None, 'missing', _RAY_ERROR_REASONS.get(int(code), 'no_boundary')
+    return _ray_boundary_python(raster, point, direction, corridor=corridor)
+
+
+def ray_boundary_batch(raster, points, directions, corridor=None):
+    """Vectorized exact grid-face ray distances for offline domain building."""
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    dirs = np.ascontiguousarray(directions, dtype=np.float64)
+    if _ray_boundary_batch_kernel is not None and 'classify' not in getattr(raster, '__dict__', {}):
+        occ = np.ascontiguousarray(raster.occupancy, dtype=np.int8)
+        use_corr = corridor is not None
+        corr = np.ascontiguousarray(corridor, dtype=np.bool_) if use_corr else _DUMMY_CORRIDOR
+        rot = raster.rotation
+        codes, dists = _ray_boundary_batch_kernel(
+            pts, dirs,
+            float(raster.origin[0]), float(raster.origin[1]),
+            float(rot[0, 0]), float(rot[0, 1]), float(rot[1, 0]), float(rot[1, 1]),
+            float(raster.resolution), int(raster.width), int(raster.height),
+            occ, use_corr, corr,
+        )
+        if np.any(codes < 0):
+            raise ValueError('invalid ray direction')
+        bad = np.flatnonzero((codes != 0) & (codes != 1))
+        if len(bad):
+            return dists, int(bad[0])
+        return dists, None
+    dists = np.empty(len(pts), dtype=np.float64)
+    for i in range(len(pts)):
+        _, d, _, err = _ray_boundary_python(raster, pts[i], dirs[i], corridor=corridor)
+        if err is not None:
+            return dists, i
+        dists[i] = d
+    return dists, None
 
 
 def distance_balanced_seed(raster, corridor):

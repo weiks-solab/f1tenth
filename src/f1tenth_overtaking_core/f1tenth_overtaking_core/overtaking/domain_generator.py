@@ -23,13 +23,25 @@ def exact_start(geometry, pose):
 
 
 class DomainGenerator:
+    _supports_source_frenet = True
+
     def __init__(self, domain, target_policy='reference_centerline', lateral_inset_m=0.):
         self.domain = domain
         self.target_policy = target_policy
         self.lateral_inset_m = lateral_inset_m
 
     def __call__(self, geometry, x, y, yaw, **settings):
-        start, reason = exact_start(geometry, [x, y, yaw])
+        from .reference_path import _matching_static_frenet
+        matched = _matching_static_frenet(geometry, settings.get('source_frenet'), [x, y, yaw])
+        if matched is not None:
+            e_psi = float(matched['e_psi'])
+            if abs(e_psi) >= math.pi/2-1e-3:
+                start, reason = None, 'heading_not_forward'
+            else:
+                s, d = float(matched['s_wrapped']), float(matched['d'])
+                start, reason = dict(s=s, d=d, d_prime=float(matched['jacobian'])*math.tan(e_psi)), None
+        else:
+            start, reason = exact_start(geometry, [x, y, yaw])
         if start is None:
             raise ValueError('Invalid start: '+str(reason))
         length = settings['lookahead_m']
@@ -40,7 +52,9 @@ class DomainGenerator:
             return dict(start=start, paths=reject_paths(plan['reason']), **{k: v for k, v in plan.items() if k != 'paths'})
         # Reconstruct the mathematical start independently, so make_plan's
         # pose gate checks the curve rather than a copied source x/y/yaw.
-        reference = geometry.reference(start['s'])
+        from .reference_lookup import get_reference_lookup
+        lookup = get_reference_lookup(geometry, domain=self.domain)
+        reference = lookup.reference(start['s']) if lookup is not None else geometry.reference(start['s'])
         nx, ny = -reference['tangent'][1], reference['tangent'][0]
         first = dict(x=reference['xy'][0]+start['d']*nx,
             y=reference['xy'][1]+start['d']*ny,

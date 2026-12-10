@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# Adapted from f1tenth_benchmarks 9b24294.
 """ROS-independent timestamped Frenet tracking with explicit recovery epochs."""
 from dataclasses import dataclass,asdict
 import math
@@ -52,6 +54,7 @@ class FrenetTracker:
         return dict(valid=False,reason=None,geometry_id=self.geometry.geometry_id,frame_id='map',
                     epoch=self.epoch,needs_reset=self.needs_reset,s_wrapped=None,s_unwrapped=None,
                     d=None,e_psi=None,wrap_count=None,selection_mode=None,
+                    static_projection_matches=False,
                     planning_allowed=False,domain_verified=False,
                     source_reference=self.source_reference,offset_calibrated=self.offset_calibrated)
 
@@ -121,6 +124,8 @@ class FrenetTracker:
             if abs(selected['e_psi'])>self.options.heading_tolerance_rad:
                 return self._reject('heading_mismatch')
             unwrapped=selected['s_wrapped'];initial=unwrapped;mode='global_initialization'
+            # `global_initialization` literally called `geometry.to_frenet(point, yaw)`.
+            static_matches=True
         else:
             previous=self.state;dt=timestamp-previous['timestamp']
             if dt<=0:
@@ -130,7 +135,12 @@ class FrenetTracker:
             displacement=point-np.asarray(previous['xy'])
             if np.linalg.norm(displacement)>self.options.max_speed_mps*dt+self.options.position_slack_m:
                 return self._reject('localization_jump')
-            ref=self.geometry.reference(previous['s_wrapped'])
+            lookup = None
+            cache = getattr(self.geometry, '_reference_lookup_cache', None)
+            if isinstance(cache, dict) and cache:
+                from ..overtaking.reference_lookup import get_reference_lookup
+                lookup = get_reference_lookup(self.geometry)
+            ref = lookup.reference(previous['s_wrapped']) if lookup is not None else self.geometry.reference(previous['s_wrapped'])
             if signed_speed is None:
                 predicted=float(np.dot(displacement,ref['tangent']))/previous['jacobian']
             else:
@@ -163,6 +173,18 @@ class FrenetTracker:
                     reason='progress_jump'
                 return self._reject(reason)
             candidate,delta=eligible[0]
+            # Verify whether the continuity-selected candidate is identical to what
+            # static `geometry.to_frenet(point, yaw)` would return: it must be the
+            # closest candidate (`candidates[0]`) with no competing distant branch
+            # inside the static ambiguity threshold. This stays False at crossing
+            # points where continuity resolves a statically ambiguous projection.
+            best=candidates[0]
+            static_ambiguous=any(
+                c['distance']-best['distance']<=self.geometry.raster.resolution*.5
+                and self.geometry.distance_s(c['s'],best['s'])>1
+                for c in candidates[1:]
+            )
+            static_matches=(candidate is best) and (not static_ambiguous)
             selected=dict(candidate,s_wrapped=candidate['s'])
             unwrapped=previous['s_unwrapped']+delta;initial=previous['initial_s'];mode='continuity'
         # Only this block changes the accepted pose/progress state.
@@ -173,6 +195,7 @@ class FrenetTracker:
                     s_unwrapped=unwrapped,d=selected['d'],e_psi=selected['e_psi'],
                     jacobian=selected['jacobian'],projection_xy=selected['projection_xy'],
                     timestamp=timestamp,xy=point.tolist(),yaw=yaw,selection_mode=mode,
+                    static_projection_matches=static_matches,
                     inside_track=True,inside_valid_domain=True,
                     domain_membership_method='history_constrained_projection',
                     wrap_count=math.floor(unwrapped/self.geometry.curve.L)-math.floor(initial/self.geometry.curve.L) if self.geometry.curve.closed else 0,
